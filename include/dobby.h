@@ -175,6 +175,8 @@ void dobby_enable_near_branch_trampoline();
 void dobby_disable_near_branch_trampoline();
 #endif
 
+void dobby_set_anon_vma_name(const char *name);
+
 #ifdef __cplusplus
 }
 #endif

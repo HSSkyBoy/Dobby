@@ -26,15 +26,14 @@ void log_switch_to_syslog();
 
 void log_switch_to_file(const char *path);
 
-#if !defined(LOG_FUNCTION_IMPL)
+#if defined(LOGGING_DISABLE)
+#undef LOG_FUNCTION_IMPL
+#define LOG_FUNCTION_IMPL(...) ((void)0)
+#elif !defined(LOG_FUNCTION_IMPL)
 #define LOG_FUNCTION_IMPL log_internal_impl
 #endif
 
 int log_internal_impl(int level, const char *, ...);
-
-#if defined(LOGGING_DISABLE)
-#define LOG_FUNCTION_IMPL(...)
-#endif
 
 #ifdef __cplusplus
 }

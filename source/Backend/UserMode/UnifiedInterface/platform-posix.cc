@@ -13,6 +13,9 @@
 #include <unistd.h>
 
 #include <sys/mman.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -49,38 +52,11 @@ const int kMmapFd = -1;
 
 const int kMmapFdOffset = 0;
 
-#if defined(__ANDROID__)
-#ifndef __NR_memfd_create
-#if defined(__aarch64__)
-#define __NR_memfd_create 279
-#elif defined(__arm__)
-#define __NR_memfd_create 385
-#elif defined(__x86_64__)
-#define __NR_memfd_create 319
-#elif defined(__i386__)
-#define __NR_memfd_create 356
-#endif
-#endif
-#ifndef MFD_CLOEXEC
-#define MFD_CLOEXEC 0x0001U
-#endif
+static const char *g_anon_vma_name = nullptr;
 
-static int CreateCodeCaveBackingFd(size_t size) {
-#ifdef __NR_memfd_create
-  long fd = syscall(__NR_memfd_create, "jit-cache", MFD_CLOEXEC);
-  if (fd < 0)
-    return -1;
-  if (ftruncate((int)fd, (off_t)size) != 0) {
-    close((int)fd);
-    return -1;
-  }
-  return (int)fd;
-#else
-  (void)size;
-  return -1;
-#endif
+extern "C" void dobby_set_anon_vma_name(const char *name) {
+  g_anon_vma_name = name;
 }
-#endif // __ANDROID__
 
 // ================================================================
 // base :: Thread
@@ -167,30 +143,38 @@ void *OSMemory::Allocate(size_t size, MemoryPermission access) {
 void *OSMemory::Allocate(size_t size, MemoryPermission access, void *fixed_address) {
   int prot = GetProtectionFromMemoryPermission(access);
 
-  int base_flags = (fixed_address != nullptr) ? MAP_FIXED : 0;
-
-#if defined(__ANDROID__)
-  // Prefer a memfd backing so the region carries a pathname (see
-  // CreateCodeCaveBackingFd). MAP_SHARED keeps the executable pages tied to the
-  // memfd rather than becoming COW anonymous copies on first write, so the
-  // mapping keeps its name across the RW->RX permission flip Dobby does later.
-  // Best-effort only: if the kernel/SELinux rejects an executable file-backed
-  // mapping (some ROMs allow anonymous execmem but not memfd exec), fall back to
-  // the original anonymous mapping so we are never worse than before.
-  int backing_fd = CreateCodeCaveBackingFd(size);
-  if (backing_fd >= 0) {
-    void *result =
-        mmap(fixed_address, size, prot, base_flags | MAP_SHARED, backing_fd, 0);
-    close(backing_fd);  // the mapping holds its own reference
-    if (result != MAP_FAILED)
-      return result;
-  }
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  if (fixed_address != nullptr) {
+#if defined(__linux__) || defined(__ANDROID__)
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
 #endif
-
-  void *result =
-      mmap(fixed_address, size, prot, base_flags | MAP_PRIVATE | MAP_ANONYMOUS, kMmapFd, kMmapFdOffset);
+    flags |= MAP_FIXED_NOREPLACE;
+#else
+    flags |= MAP_FIXED;
+#endif
+  }
+  void *result = mmap(fixed_address, size, prot, flags, kMmapFd, kMmapFdOffset);
   if (result == MAP_FAILED)
     return nullptr;
+
+  if (fixed_address != nullptr && result != fixed_address) {
+    munmap(result, size);
+    return nullptr;
+  }
+
+#if defined(__linux__) || defined(__ANDROID__)
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+  if (g_anon_vma_name != nullptr) {
+    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)result, (unsigned long)size,
+          (unsigned long)g_anon_vma_name);
+  }
+#endif
 
   return result;
 }
@@ -232,7 +216,10 @@ void OSPrint::Print(const char *format, ...) {
 }
 
 void OSPrint::VPrint(const char *format, va_list args) {
-#if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
+#if defined(LOGGING_DISABLE)
+  (void)format;
+  (void)args;
+#elif defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
   __android_log_vprint(ANDROID_LOG_INFO, ANDROID_LOG_TAG, format, args);
 #else
   vprintf(format, args);
@@ -247,7 +234,10 @@ void OSPrint::PrintError(const char *format, ...) {
 }
 
 void OSPrint::VPrintError(const char *format, va_list args) {
-#if defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
+#if defined(LOGGING_DISABLE)
+  (void)format;
+  (void)args;
+#elif defined(ANDROID) && !defined(ANDROID_LOG_STDOUT)
   __android_log_vprint(ANDROID_LOG_ERROR, LOG_TAG, format, args);
 #else
   vfprintf(stderr, format, args);
